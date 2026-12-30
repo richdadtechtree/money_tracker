@@ -2640,6 +2640,20 @@ const posGrid = new GridTable({
     const apply = () => { if (typeSel) typeSel.disabled = kindSel.value !== 'etf'; };
     apply();
     kindSel.addEventListener('change', apply);
+    // 여러 계좌에 나눠 가진 종목은 수량·평단 입력칸을 잠근다
+    if (r && r.override_locked) {
+      ['qty_override', 'avg_price_override'].forEach(k => {
+        const el = tr.querySelector(`[data-key="${k}"]`);
+        if (el) { el.disabled = true; el.placeholder = '여러 계좌'; el.title = '여러 계좌에 나눠 보유한 종목은 매매 거래내역에서 고쳐 주세요.'; }
+      });
+    }
+  },
+  // 잠긴 칸은 서버에 아예 보내지 않는다 (보내면 빈 값 = 수기 값 해제로 처리된다)
+  prepareData: (id, data) => {
+    if (posGrid.rows.find(x => String(x.id) === id)?.override_locked) {
+      delete data.qty_override;
+      delete data.avg_price_override;
+    }
   },
 });
 // 저장/삭제/가격갱신 뒤 어디서든 stockGrid.load(), etfGrid.load() 가 불리므로, 합친 표는 두 원본의 현재 행을 다시 합치기만 한다
