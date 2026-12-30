@@ -67,6 +67,19 @@
   </div>
 </div>
 
+<!-- 상단 메뉴: 계좌와 상관없는 화면(DC·코인·공모주 등)도 여기서 바로 이동 -->
+<ul class="nav nav-tabs mb-3" id="investTabs">
+  <li class="nav-item"><a class="nav-link active" data-bs-toggle="tab" href="#tab-stocks">주식·ETF</a></li>
+  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-dc" id="dcTabBtn">DC</a></li>
+  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-crypto">코인</a></li>
+  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-ipo">공모주</a></li>
+  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-split-plan">종목별 투자계획</a></li>
+  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-years" id="yearsTabBtn">연도별 기록</a></li>
+  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-rebalance" id="rebalanceTabBtn">리밸런싱</a></li>
+</ul>
+
+<!-- 계좌 영역: "주식·ETF" 메뉴에서만 보인다 -->
+<div id="stockAccountArea">
 <!-- 계좌 선택 칩: 선택한 계좌 기준으로 주식/ETF 탭의 종목·거래·손익이 바뀐다 -->
 <div class="d-flex flex-wrap align-items-center gap-2 mb-2" id="accountChips"></div>
 <div class="card border-0 shadow-sm mb-3" id="accountSummaryCard" style="display:none">
@@ -106,16 +119,7 @@
     </div>
   </div>
 </div>
-
-<ul class="nav nav-tabs mb-3" id="investTabs">
-  <li class="nav-item"><a class="nav-link active" data-bs-toggle="tab" href="#tab-stocks">주식·ETF</a></li>
-  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-dc" id="dcTabBtn">DC</a></li>
-  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-crypto">코인</a></li>
-  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-ipo">공모주</a></li>
-  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-split-plan">종목별 투자계획</a></li>
-  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-years" id="yearsTabBtn">연도별 기록</a></li>
-  <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-rebalance" id="rebalanceTabBtn">리밸런싱</a></li>
-</ul>
+</div><!-- /#stockAccountArea -->
 
 <div class="tab-content">
   <!-- 주식 탭 -->
@@ -2890,13 +2894,24 @@ const ipoGrid = new GridTable({
 
 // ── 투자 총손익 카드 / 월간 총손익 그래프 ──
 let _totalPnlData = null, _totalPnlChart = null;
+/** 지금 "주식·ETF" 메뉴를 보고 있는지 */
+function isStockTab() {
+  return document.querySelector('#investTabs .nav-link.active')?.getAttribute('href') === '#tab-stocks';
+}
+
+// 메뉴를 바꿀 때마다 계좌 영역을 보이거나 숨기고, 총손익 카드를 다시 그린다
+document.getElementById('investTabs').addEventListener('shown.bs.tab', () => {
+  document.getElementById('stockAccountArea').classList.toggle('d-none', !isStockTab());
+  renderPnlCard();
+});
+
 /** 상단 총손익 카드를 그린다.
  *  - 계좌 칩이 '전체'면 전체 기준(/api/total-pnl: 주식·ETF·공모주·코인 + 박제분)
  *  - 개별 계좌를 선택했으면 그 계좌만(계좌별 손익 요약의 그 계좌 줄: 주식·ETF). 월간 그래프는 전체 기준이라 숨긴다. */
 function renderPnlCard() {
   const res = _totalPnlData;
   if (!res) return;
-  const sel = currentAccount;
+  const sel = isStockTab() ? currentAccount : '';
   const badge = document.getElementById('pnlCardAcct');
   const sub = document.getElementById('pnlCardSub');
   const chartBtn = document.getElementById('totalPnlChartBtn');
