@@ -7455,6 +7455,61 @@ def _load_live_archive_rows(year):
     return _build_archive_rows(records, crypto_rows, year)
 
 
+# ── '이전 기록'(박제된 실현손익)의 계좌 지정 ─────────────────────
+@app.route('/api/realized-archive/items')
+def api_realized_archive_items():
+    """?year=YYYY 의 주식·ETF 박제분을 종목별로 묶어 돌려준다. 계좌를 지정하면 계좌별 실현손익에 잡힌다.
+    suggest_id: 지금 그 종목의 거래가 딱 한 계좌에만 있을 때의 추천 계좌 (저장 전에는 반영되지 않는다)."""
+    year = request.args.get('year', type=int) or date.today().year
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("""SELECT source, name, ticker, COUNT(*) AS cnt, SUM(pnl) AS pnl,
+                          MIN(account_id) AS min_acct, MAX(account_id) AS max_acct, COUNT(account_id) AS assigned
+                   FROM realized_pnl_archive WHERE year=%s AND source IN ('stock','etf')
+                   GROUP BY source, name, ticker ORDER BY name""", (year,))
+    groups = [dict(r) for r in cur.fetchall()]
+    cur.execute("""SELECT m.ticker, t.account_id FROM stock_tx t JOIN stocks m ON m.id=t.stock_id
+                   UNION SELECT m.ticker, t.account_id FROM etf_tx t JOIN etf m ON m.id=t.etf_id""")
+    held = {}
+    for r in cur.fetchall():
+        if r['ticker'] and r['account_id'] is not None:
+            held.setdefault(r['ticker'], set()).add(r['account_id'])
+    cur.close(); db.close()
+
+    items = []
+    for g in groups:
+        same = g['assigned'] == g['cnt'] and g['min_acct'] == g['max_acct']
+        accts = held.get(g['ticker'], set())
+        items.append({'source': g['source'], 'name': g['name'], 'ticker': g['ticker'],
+                      'count': int(g['cnt']), 'pnl': int(g['pnl'] or 0),
+                      'account_id': g['min_acct'] if same else None,
+                      'suggest_id': next(iter(accts)) if len(accts) == 1 else None})
+    return jsonify({'year': year, 'items': items})
+
+
+@app.route('/api/realized-archive/assign', methods=['POST'])
+def api_realized_archive_assign():
+    """{year, items:[{source, name, ticker, account_id}]} — account_id 가 null 이면 지정 해제.
+    손익 금액은 바꾸지 않고 어느 계좌의 것인지만 저장한다."""
+    body = request.get_json(silent=True) or {}
+    year = int(body.get('year') or date.today().year)
+    db = get_db()
+    cur = db.cursor()
+    cur.execute("SELECT id FROM invest_accounts")
+    valid = {r['id'] for r in cur.fetchall()}
+    for it in body.get('items') or []:
+        acct = it.get('account_id')
+        acct = int(acct) if acct not in (None, '') else None
+        if acct is not None and acct not in valid:
+            continue
+        cur.execute("""UPDATE realized_pnl_archive SET account_id=%s
+                       WHERE year=%s AND source=%s AND name IS NOT DISTINCT FROM %s AND ticker IS NOT DISTINCT FROM %s""",
+                    (acct, year, it.get('source'), it.get('name'), it.get('ticker')))
+    cur.close()
+    db.commit(); db.close()
+    return jsonify({'ok': True})
+
+
 @app.route('/api/realized-archive', methods=['GET', 'POST'])
 def api_realized_archive():
     """GET ?year=YYYY : 저장된 아카이브 합계 + 현재 거래 데이터 기준 미리보기 합계(저장 전 검증용).

@@ -1,0 +1,74 @@
+{# '이전 기록'(투자 데이터 초기화 전에 보관한 실현손익)을 계좌에 지정하는 창.
+   지정한 금액은 그 계좌의 "실현손익" 칸에 합산된다. 총손익 금액은 바뀌지 않는다. #}
+<div class="modal fade" id="archModal" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title fw-bold">이전 기록 계좌 지정 <span id="archYear" class="text-muted small"></span></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="small text-muted mb-2">종목마다 계좌를 고르고 저장하세요. <b>(추천)</b>은 지금 그 종목이 있는 계좌라서 미리 골라 둔 것입니다. 저장 전에 확인해 주세요.</div>
+        <div class="d-flex align-items-center gap-2 mb-2">
+          <span class="small">비어 있는 종목 한 번에 채우기</span>
+          <select class="form-select form-select-sm w-auto" id="archFill" data-no-dirty></select>
+        </div>
+        <table class="table table-sm align-middle">
+          <thead><tr><th>종목</th><th class="text-end">실현손익</th><th style="width:220px">계좌</th></tr></thead>
+          <tbody id="archRows"></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" id="archSave">저장</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let _archItems = [], _archYearNum = null;
+
+/** 창 열기: 화면에서 고른 연도의 이전 기록을 불러온다 */
+async function openArchiveModal() {
+  const data = await fetchJSON('/api/realized-archive/items' + (_pnlYear ? `?year=${_pnlYear}` : ''));
+  if (!data) { alert('이전 기록을 불러오지 못했습니다.'); return; }
+  _archItems = data.items; _archYearNum = data.year;
+  document.getElementById('archYear').textContent = `${data.year}년`;
+  const opts = '<option value="">지정 안 함</option>' +
+    allAccounts.map(a => `<option value="${a.id}">${_esc(a.name)}</option>`).join('');
+  document.getElementById('archFill').innerHTML = opts;
+  document.getElementById('archRows').innerHTML = _archItems.length ? _archItems.map((it, i) => `
+    <tr>
+      <td>${_esc(it.name || it.ticker || '-')} <span class="small text-muted">${it.count}건${it.account_id == null && it.suggest_id != null ? ' (추천)' : ''}</span></td>
+      <td class="text-end">${pnlHtml(it.pnl)}</td>
+      <td><select class="form-select form-select-sm arch-sel" data-i="${i}" data-no-dirty>${opts}</select></td>
+    </tr>`).join('') : '<tr><td colspan="3" class="text-center text-muted py-3">이 연도에는 이전 기록이 없습니다.</td></tr>';
+  // 저장된 계좌가 있으면 그것을, 없으면 추천 계좌를 골라 둔다
+  document.querySelectorAll('.arch-sel').forEach(sel => {
+    const it = _archItems[sel.dataset.i];
+    sel.value = it.account_id ?? it.suggest_id ?? '';
+  });
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('archModal')).show();
+}
+
+document.getElementById('archFill').addEventListener('change', e => {
+  document.querySelectorAll('.arch-sel').forEach(sel => { if (!sel.value) sel.value = e.target.value; });
+});
+
+document.getElementById('archSave').addEventListener('click', async () => {
+  const items = [...document.querySelectorAll('.arch-sel')].map(sel => {
+    const it = _archItems[sel.dataset.i];
+    return { source: it.source, name: it.name, ticker: it.ticker, account_id: sel.value || null };
+  });
+  const res = await fetchJSON('/api/realized-archive/assign', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ year: _archYearNum, items }),
+  });
+  if (!res?.ok) { alert(fetchJSON.lastError || '저장하지 못했습니다.'); return; }
+  bootstrap.Modal.getInstance(document.getElementById('archModal')).hide();
+  // 계좌별 손익 표를 새 값으로 다시 그린다
+  await loadAccountSummary();
+  renderAccountBar();
+  renderPnlCard();
+});
+</script>

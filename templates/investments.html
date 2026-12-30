@@ -20,6 +20,9 @@
 <!-- 올웨더 비중 계산기 (templates/_allweather_calc.html) -->
 {% include "_allweather_calc.html" %}
 
+<!-- '이전 기록' 계좌 지정 창 (templates/_archive_assign.html) -->
+{% include "_archive_assign.html" %}
+
 <!-- 총손익 카드: 실현손익 + 평가손익 -->
 <div class="card border-0 shadow-sm mb-3" id="totalPnlCard">
   <div class="card-body py-3">
@@ -100,6 +103,9 @@
         </table>
       </div>
       <div class="small text-muted" id="accountSummaryNote"></div>
+      <button type="button" class="btn btn-sm btn-outline-primary mt-1" id="archOpenBtn" onclick="openArchiveModal()">
+        <i class="bi bi-archive me-1"></i>이전 기록 계좌 지정
+      </button>
     </div>
   </div>
 </div>
@@ -1708,6 +1714,7 @@ function renderAccountBar() {
     : '평가금액·평가손익은 현재 보유분(종목×계좌 이동평균 매입단가) 기준이고, 실현손익은 선택한 연도 기준입니다.' +
     (others.length ? ` 계좌에 속하지 않는 실현손익 — ${others.join(', ')} — 은 위 합계에 포함되지 않습니다.` : '') +
     ' 한 줄을 누르면 그 계좌로 필터링됩니다.';
+  document.getElementById('archOpenBtn').classList.toggle('d-none', !allMode);
 }
 
 function fmtUsdCash(v) {
