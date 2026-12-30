@@ -1737,24 +1737,45 @@ def _acct_of(tx):
         return None
 
 
+def _seed_account(accounts):
+    """
+    수기 강제값(종목 전체의 수량·평단)을 어느 계좌 묶음에 적용할지 정한다.
+    종목의 거래가 전부 한 계좌에만 있으면 '그 계좌의 값'이 곧 전체 값이므로 그 계좌에 적용한다.
+    그 밖(거래 없음, 여러 계좌)은 '계좌 미지정'(None) 묶음에 적용한다.
+    """
+    accounts = set(accounts)
+    return next(iter(accounts)) if len(accounts) == 1 else None
+
+
+def _item_accounts(db, tx_table, col):
+    """{종목 id: 거래가 있는 계좌 id 집합}"""
+    cur = db.cursor()
+    cur.execute(f"SELECT DISTINCT {col} AS item_id, account_id FROM {tx_table}")
+    out = {}
+    for r in cur.fetchall():
+        out.setdefault(r['item_id'], set()).add(r['account_id'])
+    cur.close()
+    return out
+
+
 def _walk_positions_by_account(txs, seed=None):
     """
     같은 종목의 거래를 계좌별로 나눠 각각 이동평균 포지션을 굴린 뒤 합친다.
     증권사마다 평단가·실현손익이 따로 계산되므로 '종목 × 계좌' 단위가 맞다.
 
-    - 수기 강제값(seed)은 종목 전체에 걸린 값이라 '계좌 미지정' 거래 묶음에만 적용한다.
-      (계좌 지정 거래가 하나도 없는 기존 종목은 예전 계산과 완전히 같다)
+    - 수기 강제값(seed)을 적용할 묶음은 _seed_account() 가 정한다.
     - 반환: (tx id -> 매도 실현손익, 전체 수량, 전체 평단가(수량 가중평균))
     """
     groups = {}
     for tx in txs:
         groups.setdefault(_acct_of(tx), []).append(tx)
-    if seed is not None and None not in groups:
-        groups[None] = []        # 강제값은 거래가 없어도 적용돼야 한다
+    target = _seed_account(groups)
+    if seed is not None and target not in groups:
+        groups[target] = []      # 강제값은 거래가 없어도 적용돼야 한다
 
     out, tot_qty, tot_cost = {}, 0.0, 0.0
     for acct, grp in groups.items():
-        pnl_map, qty, avg = _walk_positions(grp, seed if acct is None else None)
+        pnl_map, qty, avg = _walk_positions(grp, seed if acct == target else None)
         out.update(pnl_map)
         tot_qty += qty
         tot_cost += qty * avg
@@ -1870,8 +1891,14 @@ def api_stocks():
                     "realized_pnl_override, qty_override, avg_price_override, override_anchor_tx_id "
                     "FROM stocks ORDER BY name")
         stocks = [dict(r) for r in cur.fetchall()]
-        if by_acct:
-            for s_ in stocks:
+        item_accts = _item_accounts(db, 'stock_tx', 'stock_id')
+        for s_ in stocks:
+            accts = item_accts.get(s_['id'], set())
+            # 여러 계좌에 나눠 가진 종목은 '전체 합계' 강제값을 새로 넣을 수 없게 화면에서 잠근다
+            has_override = s_.get('qty_override') is not None or s_.get('avg_price_override') is not None
+            s_['override_locked'] = len(accts) > 1 and (by_acct or not has_override)
+            # 계좌별 보기: 그 계좌에만 있는 종목이면 강제값을 그대로 적용한다
+            if by_acct and accts != {acct_params[0] if acct_params else None}:
                 s_['realized_pnl_override'] = s_['qty_override'] = s_['avg_price_override'] = None
                 s_['override_anchor_tx_id'] = None
         # SQL 기반 qty (대시보드·테크트리와 동일 기준, 음수 0 처리)
@@ -1903,8 +1930,8 @@ def api_stocks():
         try:
             for s in stocks:
                 info     = sql_qty.get(s['id'], {'qty': 0.0, 'buy_qty': 0.0, 'sell_qty': 0.0})
-                if by_acct and info['qty'] <= 0:
-                    continue   # 계좌별 보기: 그 계좌에서 지금 보유 중인 종목만 (전량 매도·미거래 종목은 뺀다)
+                if by_acct and not tx_by_stock.get(s['id']):
+                    continue   # 계좌별 보기: 그 계좌에 거래가 없는 종목은 뺀다
                 qty_calc = info['qty']
                 _, avg_calc, _ = calc_position(tx_by_stock[s['id']])   # 강제값 없는 '원래' 평단가
                 avg_calc = avg_calc if (avg_calc is not None and avg_calc == avg_calc) else 0.0  # NaN guard
@@ -1912,6 +1939,8 @@ def api_stocks():
                 # 매수 → 평단가 가중평균 갱신, 매도 → 강제 평단가 대비 실현손익
                 qty, avg, realized, qty_forced, avg_forced = _position_with_overrides(
                     s, qty_calc, tx_by_stock[s['id']])
+                if by_acct and qty <= 0:
+                    continue   # 계좌별 보기: 지금 보유 중인 종목만 (수기 수정한 수량까지 반영해 판단)
                 eval_amt = round(qty * _sf(s['current_price']))
                 cost_amt = round(qty * avg)
                 s['quantity']       = qty
@@ -1964,10 +1993,10 @@ def api_stocks_detail(rid):
             return jsonify({'error': 'DC 계좌에 거래가 있는 종목은 종목코드를 비울 수 없습니다.'}), 400
         ov_clause, ov_params = _override_set_clause(data, 'stock_tx', 'stock_id', rid)
         cur.execute(
-        "UPDATE stocks SET name=%s, ticker=%s, current_price=%s, dividend=%s, memo=%s, category=%s"
+        "UPDATE stocks SET name=%s, ticker=%s, current_price=%s, dividend=COALESCE(%s, dividend), memo=%s, category=%s"
         + ov_clause + " WHERE id=%s",
         [data.get('name'), data.get('ticker'),
-        data.get('current_price', 0), data.get('dividend', 0), data.get('memo'), data.get('category')]
+        data.get('current_price', 0), data.get('dividend'), data.get('memo'), data.get('category')]
         + ov_params + [rid]
         )
         cur.close()
@@ -2296,15 +2325,19 @@ def _compute_account_positions(db, ex_rate):
         groups = {}
         for tx in cur.fetchall():
             groups.setdefault((tx['item_id'], tx['account_id']), []).append(tx)
+        item_accts = {}
+        for item_id, acct_id in groups:
+            item_accts.setdefault(item_id, set()).add(acct_id)
+        targets = {i: _seed_account(item_accts.get(i, ())) for i in masters}
         for item_id, m in masters.items():
             seed = _override_seed(m)
-            if seed is not None and (item_id, None) not in groups:
-                groups[(item_id, None)] = []        # 거래 없이 강제값만 있는 종목
+            if seed is not None and (item_id, targets[item_id]) not in groups:
+                groups[(item_id, targets[item_id])] = []   # 거래 없이 강제값만 있는 종목
         for (item_id, acct_id), txs in groups.items():
             m = masters.get(item_id)
             if m is None:
                 continue
-            _pnl, qty, avg = _walk_positions(txs, _override_seed(m) if acct_id is None else None)
+            _pnl, qty, avg = _walk_positions(txs, _override_seed(m) if acct_id == targets.get(item_id) else None)
             if qty <= 0:
                 continue
             mul = ex_rate if is_foreign_ticker(m['ticker']) else 1.0
@@ -3375,8 +3408,12 @@ def api_etf():
         cur.execute("SELECT id, name, ticker, current_price, etf_type, category, memo, COALESCE(ath,0) as ath, "
                     "qty_override, avg_price_override, override_anchor_tx_id FROM etf ORDER BY name")
         etfs = [dict(r) for r in cur.fetchall()]
-        if by_acct:
-            for e_ in etfs:
+        item_accts = _item_accounts(db, 'etf_tx', 'etf_id')
+        for e_ in etfs:
+            accts = item_accts.get(e_['id'], set())
+            has_override = e_.get('qty_override') is not None or e_.get('avg_price_override') is not None
+            e_['override_locked'] = len(accts) > 1 and (by_acct or not has_override)
+            if by_acct and accts != {acct_params[0] if acct_params else None}:
                 e_['qty_override'] = e_['avg_price_override'] = e_['override_anchor_tx_id'] = None
         # SQL 기반 qty (대시보드·테크트리와 동일 기준, 음수 0 처리)
         cur.execute("""
@@ -3405,8 +3442,8 @@ def api_etf():
         try:
             for e in etfs:
                 info     = sql_etf.get(e['id'], {'qty': 0.0, 'buy_qty': 0.0, 'sell_qty': 0.0})
-                if by_acct and info['qty'] <= 0:
-                    continue   # 계좌별 보기: 그 계좌에서 지금 보유 중인 종목만
+                if by_acct and not tx_by_etf.get(e['id']):
+                    continue   # 계좌별 보기: 그 계좌에 거래가 없는 종목은 뺀다
                 qty_calc = info['qty']
                 _, avg_calc, _ = calc_position(tx_by_etf[e['id']])     # 강제값 없는 '원래' 평단가
                 avg_calc = avg_calc if (avg_calc is not None and avg_calc == avg_calc) else 0.0  # NaN guard
@@ -3414,6 +3451,8 @@ def api_etf():
                 # 매수 → 평단가 가중평균 갱신, 매도 → 강제 평단가 대비 실현손익
                 qty, avg, realized, qty_forced, avg_forced = _position_with_overrides(
                     e, qty_calc, tx_by_etf[e['id']])
+                if by_acct and qty <= 0:
+                    continue   # 계좌별 보기: 지금 보유 중인 종목만 (수기 수정한 수량까지 반영해 판단)
                 eval_amt = round(qty * _sf(e['current_price']))
                 cost_amt = round(qty * avg)
                 e['quantity']       = qty
@@ -7291,6 +7330,7 @@ def _calc_realized_records():
     """)
     ipo_txs = [dict(r) for r in cur.fetchall()]
     cur.close()
+    seeds = {'stock': _override_seed_map(db, 'stocks'), 'etf': _override_seed_map(db, 'etf')}
     db.close()
 
     from collections import defaultdict
@@ -7299,11 +7339,23 @@ def _calc_realized_records():
         # 평단가는 증권사(계좌)마다 따로 굴러가므로 종목 × 계좌 단위로 묶는다
         tx_by_asset[(tx['source'], tx['asset_id'], tx['account_id'])].append(tx)
 
+    item_accts = defaultdict(set)
+    for source, asset_id, account_id in tx_by_asset:
+        item_accts[(source, asset_id)].add(account_id)
+
     realized_records = []
     for (source, asset_id, account_id), txs in tx_by_asset.items():
         qty = 0.0
         avg_cost = 0.0
+        # 수기 수정한 수량·평단이 있으면 그 값을 출발점으로 삼는다 (포지션 표와 같은 기준)
+        seed = seeds[source].get(asset_id)
+        if account_id != _seed_account(item_accts[(source, asset_id)]):
+            seed = None
         for tx in txs:
+            if seed and tx['tx_id'] > seed[2]:     # 기준점을 넘는 첫 거래 직전에 수기 값으로 교체
+                qty = seed[0] if seed[0] is not None else qty
+                avg_cost = seed[1] if seed[1] is not None else avg_cost
+                seed = None
             tq = float(tx['quantity'] or 0.0)
             tp = float(tx['price'] or 0.0)
             if tx['tx_type'] in ('buy', '매수'):
