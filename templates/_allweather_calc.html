@@ -1,0 +1,183 @@
+{# ══════════════════════════════════════════════════════════════════
+   올웨더 비중 계산기 (투자 관리 화면 맨 위)
+   - 자산별 "지금 가진 금액" + "추가 투자금(선택)"을 넣으면 목표 40/30/15/7.5/7.5 대비
+     얼마가 부족한지 바로 보여준다.
+   - 입력값은 이 브라우저에만 저장된다(localStorage). 서버·DB 는 건드리지 않는다.
+   ══════════════════════════════════════════════════════════════════ #}
+<div class="card border-0 shadow-sm mb-3" id="awtCard">
+  <div class="card-body py-3">
+    <a class="fw-bold text-decoration-none text-reset d-block" data-bs-toggle="collapse" href="#awtBody" role="button">
+      <i class="bi bi-pie-chart me-1 text-primary"></i>올웨더 비중 계산기
+      <small class="text-muted fw-normal">(40 · 30 · 15 · 7.5 · 7.5)</small>
+      <i class="bi bi-chevron-down small ms-1"></i>
+    </a>
+
+    <div class="collapse show" id="awtBody">
+      <!-- 한 줄 요약: 무엇이 얼마나 부족한지 -->
+      <div class="d-flex flex-wrap align-items-center gap-2 mt-2 mb-2" id="awtSummary"></div>
+
+      <div class="table-responsive">
+        <table class="table table-sm align-middle mb-2" style="min-width:760px">
+          <thead>
+            <tr>
+              <th>자산</th>
+              <th style="width:180px">지금 가진 금액</th>
+              <th style="min-width:180px">현재 비중 <small class="text-muted fw-normal">(│ = 목표)</small></th>
+              <th class="text-end">목표 금액</th>
+              <th class="text-end">부족 / 초과</th>
+              <th class="text-end awt-split-col">추가금 나누기</th>
+            </tr>
+          </thead>
+          <tbody id="awtRows"></tbody><!-- 자산 5줄은 아래 스크립트가 만든다 -->
+        </table>
+      </div>
+
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <label class="small fw-semibold mb-0" for="awtExtra">추가 투자금</label>
+        <div class="input-group input-group-sm" style="width:200px">
+          <input type="text" inputmode="numeric" class="form-control text-end" id="awtExtra" placeholder="0" data-no-dirty>
+          <span class="input-group-text">원</span>
+        </div>
+        <span class="small text-muted">합계 <strong id="awtTotal">0원</strong></span>
+        <button type="button" class="btn btn-sm btn-outline-primary ms-auto" id="awtLoadBtn">
+          <i class="bi bi-download me-1"></i>내 올웨더 보유액 불러오기
+        </button>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="awtClearBtn">지우기</button>
+      </div>
+      <div class="small text-muted mt-1" id="awtNote"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+// common.js(fmt, fetchJSON)가 다 읽힌 뒤에 실행
+document.addEventListener('DOMContentLoaded', () => {
+  // 1) 목표 비중: 비율을 바꾸려면 여기의 pct 만 고치면 된다(합계 100).
+  //    key 는 리밸런싱 탭의 자산군 이름과 같아야 "불러오기"가 동작한다.
+  const ASSETS = [
+    { key: 'long_bond',  label: '미국 장기채', pct: 40,  color: '#3b82f6' },
+    { key: 'equity',     label: '주식(S&P)',   pct: 30,  color: '#10b981' },
+    { key: 'short_bond', label: '미국 단기채', pct: 15,  color: '#f59e0b' },
+    { key: 'gold',       label: '금',          pct: 7.5, color: '#f97316' },
+    { key: 'cash',       label: '현금',        pct: 7.5, color: '#6b7280' },
+  ];
+  const STORE_KEY = 'awt_calc_values';
+  const $ = id => document.getElementById(id);
+  // 입력칸의 "1,000,000" → 숫자 1000000
+  const toNum = el => parseInt(el.value.replace(/[^0-9]/g, '') || '0', 10);
+  const won = v => fmt(v) + '원';
+
+  // 2) 표의 5줄 만들기
+  $('awtRows').innerHTML = ASSETS.map(a => `
+    <tr>
+      <td><span class="badge rounded-pill" style="background:${a.color}">${a.label} ${a.pct}%</span></td>
+      <td><div class="input-group input-group-sm">
+        <input type="text" inputmode="numeric" class="form-control text-end awt-input" id="awt-${a.key}" placeholder="0" data-no-dirty>
+        <span class="input-group-text">원</span></div></td>
+      <td><div class="d-flex align-items-center gap-2">
+        <div class="position-relative flex-grow-1 rounded" style="height:10px;background:rgba(128,128,128,.25)">
+          <div class="rounded" id="awt-bar-${a.key}" style="height:10px;width:0;background:${a.color}"></div>
+          <div class="position-absolute" style="left:${a.pct}%;top:-3px;width:2px;height:16px;background:currentColor"></div>
+        </div>
+        <span class="small" style="width:44px;text-align:right" id="awt-pct-${a.key}">-</span></div></td>
+      <td class="text-end small" id="awt-target-${a.key}">-</td>
+      <td class="text-end fw-bold" id="awt-gap-${a.key}">-</td>
+      <td class="text-end fw-semibold awt-split-col" id="awt-split-${a.key}">-</td>
+    </tr>`).join('');
+
+  // 3) 계산: 목표금액 = (보유 합계 + 추가금) × 목표비중, 부족액 = 목표금액 − 보유금액
+  function calc() {
+    const have = ASSETS.map(a => toNum($('awt-' + a.key)));
+    const extra = toNum($('awtExtra'));
+    const held = have.reduce((s, v) => s + v, 0);
+    const total = held + extra;
+    const gaps = ASSETS.map((a, i) => Math.round(total * a.pct / 100) - have[i]);
+    // 팔지 않고 추가금만 쓸 때: 부족한 자산끼리 부족액 비율대로 나눈다
+    const shortSum = gaps.reduce((s, g) => s + Math.max(g, 0), 0);
+
+    ASSETS.forEach((a, i) => {
+      const actual = held > 0 ? have[i] / held * 100 : 0;
+      $('awt-pct-' + a.key).textContent = held > 0 ? actual.toFixed(1) + '%' : '-';
+      $('awt-bar-' + a.key).style.width = Math.min(actual, 100) + '%';
+      $('awt-target-' + a.key).textContent = total > 0 ? won(Math.round(total * a.pct / 100)) : '-';
+
+      const g = gaps[i];
+      $('awt-gap-' + a.key).innerHTML = total === 0 ? '-'
+        : g > 0 ? `<span class="text-primary">▲ ${won(g)} 부족</span>`
+        : g < 0 ? `<span class="text-danger">▼ ${won(-g)} 초과</span>`
+        : '<span class="text-success">✔ 딱 맞음</span>';
+
+      const buy = shortSum > 0 ? Math.floor(extra * Math.max(g, 0) / shortSum) : 0;
+      $('awt-split-' + a.key).textContent = buy > 0 ? '+' + won(buy) : '-';
+    });
+
+    // 추가금이 없으면 "추가금 나누기" 열은 숨긴다
+    document.querySelectorAll('#awtCard .awt-split-col').forEach(el => el.classList.toggle('d-none', extra === 0));
+    $('awtTotal').textContent = won(total);
+
+    // 요약: 부족한 것만, 많이 부족한 순서로
+    const lacking = ASSETS.map((a, i) => ({ ...a, gap: gaps[i] }))
+      .filter(a => a.gap > 0).sort((x, y) => y.gap - x.gap);
+    $('awtSummary').innerHTML =
+      total === 0 ? '<span class="small text-muted">금액을 넣으면 부족한 자산이 여기에 표시됩니다.</span>'
+      : lacking.length === 0 ? '<span class="fw-semibold text-success">✔ 모든 자산이 목표 비중에 맞습니다.</span>'
+      : '<span class="small fw-semibold">부족한 자산</span>' + lacking.map(a =>
+          `<span class="badge fs-6 fw-semibold" style="background:${a.color}">${a.label} ${won(a.gap)}</span>`).join('');
+
+    // 입력값 저장 (저장 공간을 못 쓰는 브라우저에서도 계산은 계속되게 try)
+    try {
+      const saved = { extra };
+      ASSETS.forEach((a, i) => { saved[a.key] = have[i]; });
+      localStorage.setItem(STORE_KEY, JSON.stringify(saved));
+    } catch (e) { /* 저장만 생략 */ }
+  }
+
+  const setVal = (el, v) => { el.value = v > 0 ? fmt(v) : ''; };
+
+  // 4) 입력할 때마다 천 단위 콤마를 붙이고 다시 계산
+  [...ASSETS.map(a => $('awt-' + a.key)), $('awtExtra')].forEach(el => {
+    el.addEventListener('input', () => {
+      const fromEnd = el.value.length - el.selectionStart;   // 커서 위치 유지용
+      setVal(el, toNum(el));
+      const pos = Math.max(el.value.length - fromEnd, 0);
+      el.setSelectionRange(pos, pos);
+      calc();
+    });
+  });
+
+  // 5) 리밸런싱 탭에 배분해 둔 종목의 평가액 + 현금을 가져와 채우기
+  $('awtLoadBtn').addEventListener('click', async () => {
+    const data = await fetchJSON('/api/rebalance');
+    if (!data) { $('awtNote').textContent = '보유액을 불러오지 못했습니다. 잠시 후 다시 눌러 주세요.'; return; }
+    const sums = { cash: data.cash || 0 };
+    let skipped = 0;
+    (data.items || []).forEach(it => {
+      if (it.asset_class) sums[it.asset_class] = (sums[it.asset_class] || 0) + (it.eval_amount || 0);
+      else skipped++;
+    });
+    ASSETS.forEach(a => setVal($('awt-' + a.key), Math.round(sums[a.key] || 0)));
+    calc();
+    $('awtNote').textContent = skipped
+      ? `자산군이 지정되지 않은 올웨더 종목 ${skipped}개는 빠졌습니다. 리밸런싱 탭에서 끌어다 놓고 저장하면 포함됩니다.`
+      : '리밸런싱 탭에 저장된 배분과 현금 금액을 불러왔습니다.';
+  });
+
+  $('awtClearBtn').addEventListener('click', () => {
+    [...ASSETS.map(a => $('awt-' + a.key)), $('awtExtra')].forEach(el => { el.value = ''; });
+    $('awtNote').textContent = '';
+    calc();
+  });
+
+  // 6) 지난번 입력값 복원 + 접기 상태 기억
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+    ASSETS.forEach(a => setVal($('awt-' + a.key), saved[a.key]));
+    setVal($('awtExtra'), saved.extra);
+    if (localStorage.getItem('awt_calc_closed') === '1') $('awtBody').classList.remove('show');
+    $('awtBody').addEventListener('hidden.bs.collapse', () => localStorage.setItem('awt_calc_closed', '1'));
+    $('awtBody').addEventListener('shown.bs.collapse', () => localStorage.setItem('awt_calc_closed', '0'));
+  } catch (e) { /* 저장된 값이 깨졌으면 빈 상태로 시작 */ }
+
+  calc();
+});
+</script>
